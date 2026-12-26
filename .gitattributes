@@ -2,3 +2,5 @@
 *.ps1 text eol=crlf
 *.vbs text eol=crlf
 *.cs text eol=crlf
+# What Shot's own text reader has learned: numbers, not text.
+Reader.dat binary

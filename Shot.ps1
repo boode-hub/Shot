@@ -36,7 +36,7 @@ if (-not $Test) {
 # (named by a fingerprint of Shot.cs), so starting takes about a second; a folder that
 # cannot be written to compiles it in memory each time instead.
 $cs = Join-Path $PSScriptRoot 'Shot.cs'
-$refs = 'System.Windows.Forms', 'System.Drawing', 'System.Web.Extensions', 'System.IO.Compression'
+$refs = 'System.Windows.Forms', 'System.Drawing', 'System.Web.Extensions', 'System.IO.Compression', 'System.Numerics'
 function Use-Shot {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $id = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($cs)), 0, 8).Replace('-', '')
@@ -58,6 +58,7 @@ function Use-Shot {
 
 try {
     Use-Shot
+    [Shot.App]::ReaderFile = Join-Path $PSScriptRoot 'Reader.dat'
 
     if ($Test) {
         $result = [Shot.Tests]::Run()

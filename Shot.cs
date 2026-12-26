@@ -13,6 +13,7 @@ using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Net;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -2300,6 +2301,7 @@ namespace Shot
     {
         public RectangleF Box;
         public string Text;
+        public double Sure;        // how sure Shot's own reader was of it, 0 to 1
         public OcrLine(RectangleF box, string text) { Box = box; Text = text; }
     }
 
@@ -2307,7 +2309,334 @@ namespace Shot
     class OcrPass
     {
         public string Name;
+        public bool Own;           // by Shot's own reader, not Windows OCR
         public List<OcrLine> Lines;
+    }
+
+    /// Shot's own reader: a small neural network trained on screen fonts, large and small, sharp and
+    /// blurred. Windows OCR expects words, so it skips or "corrects" addresses, hashes and paths; this one
+    /// reads one letter at a time. Its weights are in Reader.dat, beside Shot.cs.
+    class LetterNet
+    {
+        internal const int Rows = 32;      // it reads a line of text drawn this many pixels tall
+        internal int Out { get { return ls[ls.Length - 1].Out; } }   // what each step can be: nothing, or one of Letters
+        internal const string Letters = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u20ac\u00a3\u00b0\u00a9\u2022\u2026\u2013\u2014\u2018\u2019\u201c\u201d\u00d7\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed\u00ee\u00ef\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f9\u00fa\u00fb\u00fc\u00fd\u00ff\u00df\u0153\u0161\u017e\u010d\u00c0\u00c1\u00c2\u00c3\u00c4\u00c5\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb\u00cc\u00cd\u00ce\u00cf\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d9\u00da\u00db\u00dc\u00dd\u0152\u0160\u017d\u010c\u00bf\u00a1\u00ab\u00bb\u00a7\u00b1\u00b5\u00b2\u00b3";
+
+        /// One layer's weights, ordered so that one input value times four outputs is one instruction.
+        class Layer { public int Out, In, H, W; public Vector4[] K; public Vector4[] Bias; }
+        readonly Layer[] ls;
+
+        internal LetterNet(byte[] file)
+        {
+            using (var r = new BinaryReader(new MemoryStream(file)))
+            {
+                if (Encoding.ASCII.GetString(r.ReadBytes(8)) != "SHOTNET1") throw new InvalidDataException("Not a reader file.");
+                ls = new Layer[r.ReadInt32()];
+                for (int n = 0; n < ls.Length; n++)
+                {
+                    var l = ls[n] = new Layer { Out = r.ReadInt32(), In = r.ReadInt32(), H = r.ReadInt32(), W = r.ReadInt32() };
+                    if (l.Out <= 0 || l.Out > 1024 || l.Out % 4 != 0 || l.In <= 0 || l.In > 1024 || l.H <= 0 || l.H > 64 || l.W <= 0 || l.W > 64) throw new InvalidDataException("Not a reader file.");
+                    var scale = new float[l.Out];
+                    var bias = new float[l.Out];
+                    for (int o = 0; o < l.Out; o++) scale[o] = r.ReadSingle();
+                    for (int o = 0; o < l.Out; o++) bias[o] = r.ReadSingle();
+                    int per = l.In * l.H * l.W;
+                    var q = r.ReadBytes(l.Out * per);
+                    if (q.Length != l.Out * per) throw new InvalidDataException("The reader file is cut short.");
+                    l.Bias = new Vector4[l.Out / 4];
+                    l.K = new Vector4[per * l.Out / 4];
+                    for (int g = 0; g < l.Out / 4; g++)
+                    {
+                        l.Bias[g] = new Vector4(bias[g * 4], bias[g * 4 + 1], bias[g * 4 + 2], bias[g * 4 + 3]);
+                        for (int h = 0; h < l.H; h++) for (int w = 0; w < l.W; w++) for (int i = 0; i < l.In; i++)
+                        {
+                            Func<int, float> at = k => (sbyte)q[((g * 4 + k) * l.In + i) * l.H * l.W + h * l.W + w] * scale[g * 4 + k];
+                            l.K[((h * l.W + w) * l.In + i) * (l.Out / 4) + g] = new Vector4(at(0), at(1), at(2), at(3));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A picture of h rows, w columns and l.In values each, to one with l.Out values each; negative becomes 0.
+        static float[] Conv(float[] x, int h, int w, Layer l, int sy, int sx, int py, int px, out int oh, out int ow, bool relu)
+        {
+            oh = (h + 2 * py - l.H) / sy + 1;
+            ow = (w + 2 * px - l.W) / sx + 1;
+            int g = l.Out / 4, ci = l.In;
+            var o = new float[oh * ow * l.Out];
+            var acc = new Vector4[g];
+            var K = l.K;
+            for (int y = 0; y < oh; y++)
+                for (int c = 0; c < ow; c++)
+                {
+                    Array.Copy(l.Bias, acc, g);
+                    for (int a = 0; a < l.H; a++)
+                    {
+                        int iy = y * sy - py + a;
+                        if (iy < 0 || iy >= h) continue;
+                        for (int b = 0; b < l.W; b++)
+                        {
+                            int ix = c * sx - px + b;
+                            if (ix < 0 || ix >= w) continue;
+                            Add(acc, x, (iy * w + ix) * ci, ci, K, (a * l.W + b) * ci * g);
+                        }
+                    }
+                    Store(acc, o, (y * ow + c) * l.Out, relu);
+                }
+            return o;
+        }
+
+        // acc += each input value times its weights. Most values are 0 (no ink), so those are passed over.
+        static void Add(Vector4[] acc, float[] x, int at, int n, Vector4[] K, int k)
+        {
+            int g = acc.Length;
+            for (int i = 0; i < n; )
+            {
+                // Two that count at a time: half the loading and storing.
+                while (i < n && x[at + i] == 0) i++;
+                if (i >= n) break;
+                int p = k + i * g;
+                var u = new Vector4(x[at + i]);
+                i++;
+                while (i < n && x[at + i] == 0) i++;
+                if (i >= n)
+                {
+                    for (int j = 0; j < acc.Length; j++) acc[j] += K[p + j] * u;
+                    break;
+                }
+                int q = k + i * g;
+                var v = new Vector4(x[at + i]);
+                i++;
+                for (int j = 0; j < acc.Length; j++) acc[j] += K[p + j] * u + K[q + j] * v;
+            }
+        }
+
+        static void Store(Vector4[] acc, float[] o, int at, bool relu)
+        {
+            for (int j = 0; j < acc.Length; j++) (relu ? Vector4.Max(acc[j], Vector4.Zero) : acc[j]).CopyTo(o, at + j * 4);
+        }
+
+        // Each value looks along the line by itself (one weight per value and place).
+        static float[] Along(float[] x, int w, Layer l, int gap)
+        {
+            int c = l.Out, g = c / 4, half = l.H / 2;
+            var o = new float[x.Length];
+            var acc = new Vector4[g];
+            for (int t = 0; t < w; t++)
+            {
+                Array.Copy(l.Bias, acc, g);
+                for (int a = 0; a < l.H; a++)
+                {
+                    int s = t + (a - half) * gap;
+                    if (s < 0 || s >= w) continue;
+                    for (int j = 0, i = s * c, k = a * g; j < acc.Length; j++, i += 4) acc[j] += l.K[k + j] * new Vector4(x[i], x[i + 1], x[i + 2], x[i + 3]);
+                }
+                Store(acc, o, t * c, true);
+            }
+            return o;
+        }
+
+        static readonly int[] Gaps = { 1, 1, 2, 2, 1 };
+
+        /// What each step along the line looks like: `steps` times Out values, higher is likelier.
+        internal float[] Run(byte[] line, int width, out int steps)
+        {
+            var x = new float[line.Length];
+            for (int i = 0; i < x.Length; i++) x[i] = line[i] / 255f;
+            int h = Rows, w = width;
+            x = Conv(x, h, w, ls[0], 1, 1, 1, 1, out h, out w, true);
+            x = Conv(x, h, w, ls[1], 2, 2, 1, 1, out h, out w, true);
+            x = Conv(x, h, w, ls[2], 2, 1, 1, 1, out h, out w, true);
+            x = Conv(x, h, w, ls[3], 1, 1, 1, 1, out h, out w, true);
+            x = Conv(x, h, w, ls[4], 2, 1, 1, 1, out h, out w, true);
+            x = Conv(x, h, w, ls[5], 1, 1, 0, 1, out h, out w, true);
+            for (int b = 0; b < Gaps.Length; b++)
+            {
+                int one;
+                var y = Conv(Along(x, w, ls[6 + 2 * b], Gaps[b]), 1, w, ls[7 + 2 * b], 1, 1, 0, 0, out one, out w, true);
+                for (int i = 0; i < x.Length; i++) x[i] += y[i];
+            }
+            x = Conv(x, 1, w, ls[ls.Length - 1], 1, 1, 0, 0, out h, out w, false);
+            steps = w;
+            return x;
+        }
+    }
+
+    /// Finds the lines of text in a picture by its pixels: small marks that stand out from what is beside
+    /// them, side by side at the same height. Windows OCR only reports the words it could read.
+    static class LineFinder
+    {
+        class Mark { public int L, T, R, B; public int H { get { return B - T + 1; } } }
+
+        const int Edge = 22;       // how much a pixel must differ from the next one to be part of a mark
+
+        internal static List<Rectangle> Find(byte[] grey, int W, int H)
+        {
+            var marks = Marks(grey, W, H);
+            marks.Sort((a, b) => a.L.CompareTo(b.L));
+            // The outline of a button, box or badge has letters inside it, wide apart from each other.
+            for (int i = 0; i < marks.Count; i++)
+            {
+                var f = marks[i];
+                int fw = f.R - f.L + 1, inside = 0, wide = 0;
+                if (f.H < 10 || fw < 2 * f.H && f.H < 40) continue;
+                for (int j = i + 1; j < marks.Count && marks[j].L < f.R && inside < 3; j++)
+                    if (marks[j].R < f.R && marks[j].T > f.T && marks[j].B < f.B && marks[j].H >= 4) { inside++; wide += marks[j].R - marks[j].L; }
+                if (inside >= (fw < 2 * f.H ? 3 : 2) || fw >= 2 * f.H && wide > 0.35 * fw) f.T = int.MinValue;
+            }
+            marks.RemoveAll(m => m.T == int.MinValue);
+            // Left to right: each mark joins the line it continues, or starts one.
+            var open = new List<Mark>();
+            var lines = new List<Mark>();
+            foreach (var m in marks)
+            {
+                Mark best = null;
+                double top = 0;
+                for (int i = open.Count - 1; i >= 0; i--)
+                {
+                    var l = open[i];
+                    int h = Math.Max(l.H, Math.Min(m.H, 2 * l.H)), gap = m.L - l.R;
+                    if (gap > 1.5 * Math.Max(h, 8) + 2) { if (gap > 200) open.RemoveAt(i); continue; }
+                    double o = Overlap(l, m) / (double)Math.Min(l.H, m.H);
+                    if (o < 0.5 || Math.Max(l.H, m.H) > 3.2 * Math.Min(l.H, m.H) && Math.Max(l.H, m.H) > 40) continue;
+                    // Between two lines, the one nearer in height and place.
+                    double s = Overlap(l, m) / (double)(Math.Max(l.B, m.B) - Math.Min(l.T, m.T) + 1) - 0.002 * gap;
+                    if (best == null || s > top) { best = l; top = s; }
+                }
+                if (best == null) { var n = new Mark { L = m.L, T = m.T, R = m.R, B = m.B }; open.Add(n); lines.Add(n); }
+                else { best.T = Math.Min(best.T, m.T); best.B = Math.Max(best.B, m.B); best.R = Math.Max(best.R, m.R); }
+            }
+            // Pieces of one line: a dot, a dash or an underscore apart, or two halves of it.
+            for (bool again = true; again; )
+            {
+                again = false;
+                lines.Sort((a, b) => a.T.CompareTo(b.T));
+                for (int i = 0; i < lines.Count; i++)
+                    for (int j = i + 1; j < lines.Count; j++)
+                    {
+                        Mark a = lines[i], b = lines[j];
+                        if (b.T > a.B + Math.Max(a.H, 12)) break;
+                        int big = Math.Max(a.H, b.H), small = Math.Min(a.H, b.H), gap = Math.Max(a.L, b.L) - Math.Min(a.R, b.R);
+                        if (gap > 1.2 * big) continue;
+                        bool same = Overlap(a, b) >= 0.6 * small;
+                        // An underscore or comma just under the letters, a quote just above them.
+                        bool stray = small <= 0.4 * big && small <= 6 && Math.Max(a.T, b.T) - Math.Min(a.B, b.B) <= 0.2 * big && gap < 0.6 * big;
+                        if (!same && !stray) continue;
+                        a.L = Math.Min(a.L, b.L); a.R = Math.Max(a.R, b.R); a.T = Math.Min(a.T, b.T); a.B = Math.Max(a.B, b.B);
+                        lines.RemoveAt(j--);
+                        again = true;
+                    }
+            }
+            var found = new List<Rectangle>();
+            foreach (var l in lines) if (l.H >= 5 && l.R - l.L >= 2) Split(grey, W, H, Rectangle.FromLTRB(l.L, l.T, Math.Min(W, l.R + 2), Math.Min(H, l.B + 2)), found);
+            return found;
+        }
+
+        /// Two lines whose soft edges touch come as one box: cut it at the emptiest row near the middle.
+        static void Split(byte[] g, int W, int H, Rectangle r, List<Rectangle> found)
+        {
+            r = Tight(g, W, H, r);
+            if (r.Height >= 14 && r.Width > 3 * r.Height)
+            {
+                // How much each row changes from pixel to pixel: a lot through letters, little between lines.
+                var rows = new int[r.Height];
+                int peak = 0, at = -1;
+                for (int y = 0; y < r.Height; y++)
+                {
+                    for (int x = r.Left + 1, i = (r.Top + y) * W; x < r.Right; x++) rows[y] += Math.Max(0, Math.Abs(g[i + x] - g[i + x - 1]) - 6);
+                    peak = Math.Max(peak, rows[y]);
+                }
+                for (int y = r.Height * 3 / 10; y <= r.Height * 7 / 10; y++) if (at < 0 || rows[y] < rows[at]) at = y;
+                int up = 0, down = 0;
+                for (int y = 0; y < r.Height; y++) if (y < at) up = Math.Max(up, rows[y]); else down = Math.Max(down, rows[y]);
+                if (rows[at] < 0.14 * Math.Min(up, down) && Math.Min(up, down) > 0.35 * peak)
+                {
+                    Split(g, W, H, new Rectangle(r.X, r.Y, r.Width, at), found);
+                    Split(g, W, H, new Rectangle(r.X, r.Y + at, r.Width, r.Height - at), found);
+                    return;
+                }
+            }
+            found.Add(r);
+        }
+
+        /// The box around the ink that is at least a third as strong as the line's strongest: soft
+        /// edges and the smear around letters in a JPEG make it a few pixels too large.
+        static Rectangle Tight(byte[] g, int W, int H, Rectangle r)
+        {
+            var hist = new int[256];
+            for (int y = r.Top; y < r.Bottom; y++) for (int x = r.Left; x < r.Right; x++) hist[g[y * W + x]]++;
+            int n = r.Width * r.Height, bg = -1, lo = -1, hi = -1;
+            for (int i = 0, sum = 0; i < 256; i++)
+            {
+                sum += hist[i];
+                if (lo < 0 && sum > n * 0.02) lo = i;
+                if (bg < 0 && sum > n * 0.5) bg = i;
+                if (hi < 0 && sum > n * 0.98) hi = i;
+            }
+            int cut = Math.Max(10, Math.Max(bg - lo, hi - bg) / 3);
+            int l = r.Right, t = r.Bottom, e = r.Left - 1, b = r.Top - 1;
+            for (int y = r.Top; y < r.Bottom; y++)
+                for (int x = r.Left; x < r.Right; x++)
+                    if (Math.Abs(g[y * W + x] - bg) >= cut) { if (x < l) l = x; if (x > e) e = x; if (y < t) t = y; b = y; }
+            return e < l || b - t < 3 ? r : Rectangle.FromLTRB(l, t, e + 1, b + 1);
+        }
+
+        static int Overlap(Mark a, Mark b) { return Math.Min(a.B, b.B) - Math.Max(a.T, b.T) + 1; }
+
+        /// Connected marks: letters, or a few that touch. Frames, rules and pictures are left out.
+        static List<Mark> Marks(byte[] g, int W, int H)
+        {
+            var id = new int[W];           // the mark each pixel of the row above belongs to, + 1
+            var now = new int[W];
+            var parent = new List<int>();
+            var box = new List<Mark>();
+            Func<int, int> root = i => { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; };
+            for (int y = 0; y < H; y++)
+            {
+                int row = y * W;
+                for (int x = 0; x < W; x++)
+                {
+                    int p = g[row + x];
+                    bool on = x + 1 < W && Math.Abs(p - g[row + x + 1]) > Edge || y + 1 < H && Math.Abs(p - g[row + W + x]) > Edge;
+                    if (!on) { now[x] = 0; continue; }
+                    int r = -1;
+                    for (int k = -1; k <= 1; k++)
+                    {
+                        if (x + k < 0 || x + k >= W || id[x + k] == 0) continue;
+                        int o = root(id[x + k] - 1);
+                        if (r < 0) r = o; else if (o != r) r = Join(parent, box, r, o);
+                    }
+                    if (x > 0 && now[x - 1] != 0) { int o = root(now[x - 1] - 1); if (r < 0) r = o; else if (o != r) r = Join(parent, box, r, o); }
+                    if (r < 0) { r = parent.Count; parent.Add(r); box.Add(new Mark { L = x, T = y, R = x, B = y }); }
+                    var m = box[r];
+                    if (x < m.L) m.L = x;
+                    if (x > m.R) m.R = x;
+                    m.B = y;
+                    now[x] = r + 1;
+                }
+                var t = id; id = now; now = t;
+            }
+            var marks = new List<Mark>();
+            for (int i = 0; i < box.Count; i++)
+            {
+                if (parent[i] != i) continue;
+                var m = box[i];
+                int w = m.R - m.L + 1, h = m.H;
+                if (w * h < 2 || h > 160 || h <= 3 && w > 24 || w <= 3 && h > 40 || w > 40 * Math.Max(h, 6)) continue;
+                // The difference lies between two pixels: the mark itself starts one further on.
+                marks.Add(m);
+            }
+            return marks;
+        }
+
+        static int Join(List<int> parent, List<Mark> box, int a, int b)
+        {
+            parent[b] = a;
+            Mark m = box[a], o = box[b];
+            m.L = Math.Min(m.L, o.L); m.T = Math.Min(m.T, o.T); m.R = Math.Max(m.R, o.R); m.B = Math.Max(m.B, o.B);
+            return a;
+        }
     }
 
     /// Reads text the careful way. The screenshot goes to Windows OCR several times, prepared
@@ -2330,6 +2659,23 @@ namespace Shot
         class Way { public string Name; public Bitmap Src; public float Scale; public Prep Prep; }
 
         internal static List<OcrPass> Read(Bitmap img, bool harder, Func<Bitmap[], string[]> ocr, int maxDim)
+        {
+            // Shot's own reader works on a copy of the picture while Windows OCR reads this one.
+            using (var copy = img.Clone(new Rectangle(0, 0, img.Width, img.Height), PixelFormat.Format32bppArgb))
+            {
+                var own = System.Threading.Tasks.Task.Factory.StartNew(() =>
+                {
+                    // Without it (Reader.dat missing or damaged) there is still Windows OCR.
+                    try { return Own(copy); } catch (Exception) { return null; }
+                });
+                List<OcrPass> passes;
+                try { passes = ReadWindows(img, harder, ocr, maxDim); } finally { own.Wait(); }
+                if (own.Result != null) passes.Insert(0, own.Result);
+                return passes;
+            }
+        }
+
+        static List<OcrPass> ReadWindows(Bitmap img, bool harder, Func<Bitmap[], string[]> ocr, int maxDim)
         {
             var passes = new List<OcrPass>();
             var done = new List<Way>();
@@ -2505,6 +2851,131 @@ namespace Shot
             foreach (var l in p.Lines) hs.Add(l.Box.Height);
             hs.Sort();
             return hs[hs.Count / 2];
+        }
+
+        // ----- Shot's own reader: find the lines, then read each letter by letter
+
+        static LetterNet net;
+
+        /// Every line of text in the picture, read by the network; null when Reader.dat is not there.
+        internal static OcrPass Own(Bitmap img)
+        {
+            if (net == null)
+            {
+                if (App.ReaderFile == null || !File.Exists(App.ReaderFile)) return null;
+                net = new LetterNet(File.ReadAllBytes(App.ReaderFile));
+            }
+            int w = img.Width, h = img.Height;
+            var px = Pixels(img);
+            var grey = new byte[w * h];
+            for (int i = 0; i < grey.Length; i++) grey[i] = (byte)((px[i * 4 + 2] * 299 + px[i * 4 + 1] * 587 + px[i * 4] * 114) / 1000);
+            var boxes = LineFinder.Find(grey, w, h);
+            var lines = new OcrLine[boxes.Count];
+            System.Threading.Tasks.Parallel.For(0, lines.Length, i => lines[i] = OwnLine(grey, w, h, boxes[i]));
+            return new OcrPass { Name = "Shot's own reader", Own = true, Lines = lines.Where(l => l.Text.Length > 0).ToList() };
+        }
+
+        // The size it reads best: the ink of a line this many rows tall (most of its training was near it).
+        const float InkRows = 16;
+
+        static OcrLine OwnLine(byte[] grey, int w, int h, Rectangle box)
+        {
+            float k = InkRows / box.Height, room = 0.6f * box.Height;
+            int width, steps;
+            var line = Cut(grey, w, h, box.Left - room, box.Right + room, box.Top + box.Height / 2f, k, out width);
+            var y = net.Run(line, width, out steps);
+            double sure;
+            var text = Letters(y, steps, out sure);
+            return new OcrLine(box, text) { Sure = sure };
+        }
+
+        /// The likeliest letter at each step: a letter seen for several steps in a row is one letter,
+        /// unless there is a step of nothing between. `sure`: how likely they were on the whole, 0 to 1.
+        static string Letters(float[] y, int steps, out double sure)
+        {
+            int n = y.Length / steps, known = Math.Min(LetterNet.Letters.Length, n - 1);
+            var sb = new StringBuilder();
+            int last = 0, count = 0;
+            double logs = 0;
+            for (int t = 0; t < steps; t++)
+            {
+                int best = 0;
+                for (int c = 1; c <= known; c++) if (y[t * n + c] > y[t * n + best]) best = c;
+                double sum = 0;
+                for (int c = 0; c <= known; c++) sum += Math.Exp(y[t * n + c] - y[t * n + best]);
+                if (best != 0 || sum > 1.05) { logs -= Math.Log(sum); count++; }
+                if (best != 0 && best != last) sb.Append(LetterNet.Letters[best - 1]);
+                last = best;
+            }
+            sure = count == 0 ? 0 : Math.Exp(logs / count);
+            // Three dots look the same as the one-letter kind, and are what people type and paste.
+            return sb.Replace("\u2026", "...").ToString().Trim();
+        }
+
+        /// Cuts one line out of the grey picture for the network: 32 rows, `k` times larger, ink 255 on 0.
+        // For each output pixel: the first source pixel and the weights (a triangle, widened when shrinking).
+        static void Weights(int n, float origin, float k, int size, out int[] first, out float[][] w)
+        {
+            first = new int[n];
+            w = new float[n][];
+            float r = Math.Max(1f, 1f / k);
+            for (int i = 0; i < n; i++)
+            {
+                float c = origin + (i + 0.5f) / k - 0.5f;
+                int a = (int)Math.Floor(c - r) + 1, b = (int)Math.Ceiling(c + r) - 1;
+                if (b < a) b = a;
+                var v = new float[b - a + 1];
+                float sum = 0;
+                for (int j = a; j <= b; j++) sum += v[j - a] = Math.Max(1e-4f, 1 - Math.Abs(j - c) / r);
+                for (int j = 0; j < v.Length; j++) v[j] /= sum;
+                first[i] = a;
+                w[i] = v;
+            }
+        }
+
+        static byte[] Cut(byte[] grey, int W, int H, float x0, float x1, float cy, float k, out int width)
+        {
+            int n = width = Math.Max(8, (int)Math.Round((x1 - x0) * k));
+            int[] fx, fy;
+            float[][] wx, wy;
+            Weights(n, x0, k, W, out fx, out wx);
+            Weights(LetterNet.Rows, cy - LetterNet.Rows / 2f / k, k, H, out fy, out wy);
+            int y0 = fy[0], y1 = fy[LetterNet.Rows - 1] + wy[LetterNet.Rows - 1].Length;
+            var tmp = new float[(y1 - y0) * n];
+            for (int y = y0; y < y1; y++)
+            {
+                int row = Math.Max(0, Math.Min(H - 1, y)) * W;
+                for (int i = 0; i < n; i++)
+                {
+                    float s = 0;
+                    var v = wx[i];
+                    for (int j = 0; j < v.Length; j++) s += v[j] * grey[row + Math.Max(0, Math.Min(W - 1, fx[i] + j))];
+                    tmp[(y - y0) * n + i] = s;
+                }
+            }
+            var o = new float[LetterNet.Rows * n];
+            var hist = new int[256];
+            for (int r = 0; r < LetterNet.Rows; r++)
+                for (int i = 0; i < n; i++)
+                {
+                    float s = 0;
+                    for (int j = 0; j < wy[r].Length; j++) s += wy[r][j] * tmp[(fy[r] - y0 + j) * n + i];
+                    o[r * n + i] = s;
+                    hist[Math.Max(0, Math.Min(255, (int)(s + 0.5f)))]++;
+                }
+            // Background: the middle level. Ink: whichever end is further from it.
+            int bg = Level(hist, o.Length, 0.5f), lo = Level(hist, o.Length, 0.01f), hi = Level(hist, o.Length, 0.99f);
+            float range = Math.Max(12, Math.Max(bg - lo, hi - bg)) * (bg - lo >= hi - bg ? -1 : 1);
+            var d = new byte[o.Length];
+            for (int i = 0; i < d.Length; i++) d[i] = (byte)Math.Max(0, Math.Min(255, (o[i] - bg) / range * 255 + 0.5f));
+            return d;
+        }
+
+        static int Level(int[] hist, int n, float q)
+        {
+            int at = (int)(n * q), sum = 0;
+            for (int i = 0; i < 256; i++) { sum += hist[i]; if (sum > at) return i; }
+            return 255;
         }
 
         /// Shot.ps1 hands over one word per row: line number, x, y, width, height, text,
@@ -2719,6 +3190,7 @@ namespace Shot
 
         static readonly Regex IPv4 = new Regex(@"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(/\d{1,2})?(:\d{1,5})?$"),
             Mac = new Regex(@"^[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(\1[0-9A-Fa-f]{2}){4}$"),
+            Guid36 = new Regex(@"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"),
             MacDots = new Regex(@"^[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}$"),
             IPv6 = new Regex(@"^((?=.*::)[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}|[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){7})(/\d{1,3})?$");
 
@@ -2788,6 +3260,12 @@ namespace Shot
         {
             int digits = Count(c, ch => ch >= '0' && ch <= '9');
             if (c.Length < 3) return null;
+            if (digits >= 3 && (c.Length >= 12 || c.Length > 4 && c[1] == 'x' && "0Oo".IndexOf(c[0]) >= 0))
+            {
+                bool x = c[1] == 'x';
+                var m = Map(x ? c.Substring(2) : c, HexFrom, HexTo, "abcdefABCDEF" + (x ? "" : "-"));
+                if (m != null && (x || Guid36.IsMatch(m) || m.IndexOf('-') < 0 && m.Length % 4 == 0 && Regex.IsMatch(m, "[a-fA-F]") && Count(c, ch => HexFrom.IndexOf(ch) >= 0) * 4 <= c.Length)) return x ? "0x" + m : SameCase(m);
+            }
 
             // IPv4, also with a comma read for a dot, a /prefix or a :port. "O.O.O.O" is 0.0.0.0,
             // but "S.S.S.S" could be 5s or 8s, so it needs some digits or zeros to go on.
@@ -2883,6 +3361,7 @@ namespace Shot
         /// had exactly that line, in percent.
         internal static string Vote(List<OcrPass> passes, bool fix, out int agree)
         {
+            // Shot's own reader is the better one wherever it is sure; Windows OCR's readings vote on the rest.
             // Group the lines that sit in the same place; a line that spans two groups joins them.
             var groups = new List<List<KeyValuePair<int, OcrLine>>>();
             for (int p = 0; p < passes.Count; p++)
@@ -2905,15 +3384,23 @@ namespace Shot
                     byPass[m.Key].Add(m.Value);
                     box = RectangleF.Union(box, m.Value.Box);
                 }
-                // Seen by just one of several readings: a speck, not text.
-                if (byPass.Count == 1 && passes.Count >= 3) continue;
                 var cands = new List<string>();
-                foreach (var ls in byPass.Values)
+                string own = null;
+                double sure = 0;
+                foreach (var kv in byPass)
                 {
+                    var ls = kv.Value;
                     ls.Sort((a, b) => a.Box.Left.CompareTo(b.Box.Left));
                     var t = string.Join(" ", ls.ConvertAll(l => l.Text).ToArray());
-                    cands.Add(fix ? Fix(t) : t);
+                    if (fix) t = Fix(t);
+                    if (!passes[kv.Key].Own) { cands.Add(t); continue; }
+                    own = t;
+                    foreach (var l in ls) sure += l.Sure * l.Text.Length / ls.Sum(x => x.Text.Length);
                 }
+                int seen = byPass.Count - (own == null ? 0 : 1), windows = passes.Count(x => !x.Own);
+                if (own != null && sure < (seen == 0 ? AloneSure : OwnSure)) own = null;
+                // Seen by just one of several readings: a speck, not text.
+                if (own == null && (seen == 0 || seen == 1 && windows >= 3)) continue;
                 // The version closest to all the others, then word by word what most of them say.
                 // Windows OCR leaves out words it is unsure of rather than misreading them, so a
                 // version with a valid address in it counts as if some more readings agreed.
@@ -2925,13 +3412,51 @@ namespace Shot
                     for (int j = 0; j < cands.Count; j++) if (j != i) score += Similar(cands[i], cands[j]);
                     if (score > top + 1e-9) { top = score; best = i; }
                 }
-                string line = Words(cands, best);
+                string line = cands.Count == 0 ? "" : Words(cands, best);
+                if (own != null) line = Letters(own, line);
+                if (own != null) cands.Add(own);
                 matched += cands.FindAll(c => c == line).Count;
                 total += passes.Count;
                 chosen.Add(new OcrLine(box, line));
             }
             agree = total == 0 ? 0 : matched * 100 / total;
             return Layout(chosen);
+        }
+
+        // How sure Shot's own reader must be to be believed over Windows OCR, and where Windows saw nothing.
+        internal static double OwnSure = 0.75, AloneSure = 0.6;
+
+        /// `own`, but with Windows OCR's words where they have letters the own reader does not know,
+        /// or an accent it missed, and are the same otherwise; a whole line in another script is Windows's.
+        static string Letters(string own, string other)
+        {
+            Func<char, bool> foreign = c => c > 0x24f && char.IsLetter(c);
+            if (Count(other, foreign) * 3 > Count(other, char.IsLetter)) return other;
+            string[] a = own.Split(' '), b = other.Split(' ');
+            foreach (var pair in Align(a, b))
+            {
+                string x = a[pair.Key], y = b[pair.Value];
+                if (y != x && (y.Any(c => c > 127 && char.IsLetter(c)) && Bare(x) == Bare(y) || Thin(x) == Thin(y) && (y.Length > 3 || x.IndexOf('1') < 0) && Word.IsMatch(Trim(y)))) a[pair.Key] = y;
+            }
+            return string.Join(" ", a);
+        }
+
+        // l, I and 1 can look exactly the same: in an ordinary word, Windows OCR knows
+        // which it is (but t1 and x1 are names, not words).
+        static readonly Regex Word = new Regex("^\\p{Lu}?(\\p{Ll}*[\u2019'])?\\p{Ll}+:?$");
+        static string Thin(string s) { return s.Replace('I', 'l').Replace('1', 'l'); }
+
+        /// The letters without their accents.
+        static string Bare(string s)
+        {
+            return new string(s.Normalize(NormalizationForm.FormD).Where(c => CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark).ToArray()).Replace('\u00f8', 'o').Replace('\u00d8', 'O').Replace('\u0142', 'l');
+        }
+
+        /// For the preview: how sure Shot's own reader was, or without it how many readings agreed.
+        internal static string Certainty(List<OcrPass> passes, int agree)
+        {
+            var own = passes.Find(p => p.Own && p.Lines.Count > 0);
+            return own == null ? agree + "% agree" : Math.Round(100 * own.Lines.Sum(l => l.Sure * l.Text.Length) / own.Lines.Sum(l => l.Text.Length)) + "% sure";
         }
 
         /// Each word of cands[main], replaced by the spelling most versions have in its place.
@@ -3131,7 +3656,7 @@ namespace Shot
             box.Text = t;
             box.Select(0, 0);
             if (t.Trim().Length == 0) info.Text = "No text found. Try Read harder, or Retake with a larger area.";
-            else if (shown == 0) info.Text = "Best of " + passes.Count + " readings  \u00b7  " + (fix ? agree : agreeRaw) + "% agree  \u00b7  edit anything, then Copy";
+            else if (shown == 0) info.Text = "Best of " + passes.Count + " readings  \u00b7  " + Reader.Certainty(passes, fix ? agree : agreeRaw) + "  \u00b7  edit anything, then Copy";
             else info.Text = "Reading " + shown + " of " + passes.Count + ": " + passes[shown - 1].Name + (t == top ? "  \u00b7  same as the best" : "");
             prev.Enabled = shown > 0;
             next.Enabled = shown < passes.Count;
@@ -3454,7 +3979,7 @@ namespace Shot
 
     public static class App
     {
-        public const string Version = "2.8.1";
+        public const string Version = "2.9.0";
         const string Fallback = "Ctrl+PrintScreen";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -3462,6 +3987,8 @@ namespace Shot
         /// Shot.ps1 when Windows OCR is there, with the largest picture it takes.
         public static Func<Bitmap[], string[]> Ocr;
         public static int OcrMax;
+        /// Reader.dat: what Shot's own reader has learned (see LetterNet).
+        public static string ReaderFile;
 
         internal static Config Cfg = new Config();
         internal static Icon AppIcon;
@@ -4320,6 +4847,31 @@ namespace Shot
             Func<string, OcrPass> one = s => new OcrPass { Name = s, Lines = new List<OcrLine> { new OcrLine(new RectangleF(0, 0, 100, 20), s) } };
             int ag;
             check(Reader.Vote(new List<OcrPass> { one("10.0.0.7"), one("10.0.0.l"), one("10.0.0.7") }, false, out ag) == "10.0.0.7" && ag == 66, "readings vote");
+            Func<string, double, OcrPass> own = (says, sure) => { var op = one(says); op.Own = true; op.Lines[0].Sure = sure; return op; };
+            check(Reader.Vote(new List<OcrPass> { own("id 7f3a0c", 0.99), one("id 7f3aOc"), one("id 7f3aOc") }, false, out ag) == "id 7f3a0c", "the own reader wins where it is sure");
+            check(Reader.Certainty(new List<OcrPass> { own("abcd", 0.97), one("x") }, 16) == "97% sure" && Reader.Certainty(new List<OcrPass> { one("x") }, 16) == "16% agree", "how sure it is");
+            check(Reader.Vote(new List<OcrPass> { own("id 7f3a0c", 0.3), one("id 7f3aOc"), one("id 7f3aOc") }, false, out ag) == "id 7f3aOc", "Windows OCR wins where it is not");
+            check(Reader.Vote(new List<OcrPass> { own("10.0.0.7", 0.99) }, false, out ag) == "10.0.0.7" && Reader.Vote(new List<OcrPass> { own("%&", 0.3) }, false, out ag) == "", "what only the own reader saw");
+            check(Reader.Vote(new List<OcrPass> { own("fur 10.0.0.1", 0.99), one("f\u00fcr 1O.0.0.1") }, false, out ag) == "f\u00fcr 10.0.0.1", "letters only Windows OCR knows");
+            check(Reader.Vote(new List<OcrPass> { own("lllinois: c1ear a1l1 t1 EI", 0.99), one("Illinois: clear a1ll tl El") }, false, out ag) == "Illinois: clear a1l1 t1 El", "l, I and 1 in ordinary words");
+            check(Reader.FixWord("4fdce88b-4Obe-l3dd-9de0-8c76d8O99304") == "4fdce88b-40be-13dd-9de0-8c76d8099304" && Reader.FixWord("OxB19A6lF5") == "0xB19A61F5" && Reader.FixWord("37256f56f2lc46d0") == "37256f56f21c46d0", "GUIDs, hex and hashes");
+            // The whole way: a drawn picture, its lines found (a button's outline is not text) and read.
+            using (var page = new Bitmap(420, 130, PixelFormat.Format32bppArgb))
+            {
+                using (var pg = Graphics.FromImage(page))
+                using (var mono = new Font("Consolas", 14, GraphicsUnit.Pixel))
+                {
+                    pg.Clear(Color.FromArgb(30, 30, 30));
+                    pg.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    pg.DrawString("gw 192.168.10.254 | 3C:52:82:1F:A0:B7", mono, Brushes.Gainsboro, 12, 14);
+                    pg.DrawString("C:\\Logs\\app_01.log 0x7FfB1l", mono, Brushes.Gainsboro, 12, 42);
+                    pg.DrawRectangle(Pens.Gray, 12, 76, 110, 28);
+                    pg.DrawString("Save all", mono, Brushes.Gainsboro, 30, 81);
+                }
+                var ownRead = Reader.Own(page);
+                check(ownRead != null, "Reader.dat is there");
+                if (ownRead != null) check(Reader.PassText(ownRead, false) == "gw 192.168.10.254 | 3C:52:82:1F:A0:B7\r\nC:\\Logs\\app_01.log 0x7FfB1l\r\nSave all", "the own reader reads: " + Reader.PassText(ownRead, false).Replace("\r\n", " / "));
+            }
             check(Reader.Vote(new List<OcrPass> { one("10.0.0.l"), one("10.0.0.1"), one("1O.0.0.1") }, true, out ag) == "10.0.0.1" && ag == 100, "fixes before the vote");
 
             using (var logo = Ui.Logo(64))

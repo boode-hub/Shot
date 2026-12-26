@@ -22,11 +22,11 @@
 
 | | |
 |---|---|
-| 📦 **Portable** | Plain text files you can read: the app in `Shot.cs`, `Shot.vbs` to start it and `Remove Shot.vbs` to remove it. No installer, no `.exe`, no admin rights. Settings stay in a `data` folder beside them, so it runs from anywhere, even a USB stick. |
+| 📦 **Portable** | Plain text you can read: the app in `Shot.cs`, plus `Reader.dat` (what its text reader has learned), `Shot.vbs` to start it and `Remove Shot.vbs` to remove it. No installer, no `.exe`, no admin rights. Settings stay in a `data` folder beside them, so it runs from anywhere, even a USB stick. |
 | ⚡ **Instant** | Press **Shift + Space** and the screen freezes under your cursor. Drag, or click a window to take just that window. |
 | ✏️ **Mark it up** | Pen, highlighter, line, arrow, box, ellipse, text, blur and numbered steps, in 8 quick colours or **any colour** from the full colour panel. |
 | 📌 **Pin anything** | Keep a screenshot floating above every window while you read from it, type from it or compare. |
-| 🔤 **Copy the text** | Turn a screenshot into text with the OCR engine built into Windows, read several ways and voted on, with IP and MAC addresses put right. You see it before it is copied. |
+| 🔤 **Copy the text** | Turn a screenshot into text, small and blurry text too. Shot's own reader is made for what OCR gets wrong: IPs, MACs, hashes, paths and code. You see it before it is copied. |
 | 🔦 **Spotlight** | Double-tap **Ctrl**: the screen dims and a circle of light follows your cursor. Made for demos and screen shares. |
 | 🔒 **Private** | Blur what others should not see. Shot never connects to the internet. |
 
@@ -86,15 +86,30 @@ Select an area and press **Ctrl + T** (on a pin too). Shot shows what it read be
 - **Edit** the text if something is off, then **Copy** (or **Enter**). **Esc** closes it.
 - **◀ ▶** flip through what each way of reading saw, if one of them got a line better.
 - **Read harder** reads it more ways (slower). **Retake** takes the screenshot again.
-- **Fix IPs, MACs, numbers** is on by default. Untick it to see exactly what Windows read.
+- **Fix IPs, MACs, numbers** is on by default. Untick it to see exactly what was read.
 
-How it reads: the screenshot goes to Windows OCR several times, enlarged to the size it reads best, in
-grey, in black and white and in its own colours, with light-on-dark screens turned around. Each line is
-the version the readings agree on most, word by word. A `|` that OCR read as `l` or `I`, or left out,
-is found in the picture itself: a thin stroke standing alone that reaches below the line the letters sit
-on, which `l`, `I` and `1` never do. Then look-alike letters in addresses and numbers
-are put right: `l92.168.l.1O` → `192.168.1.10`, `0O:1a:2b:3c4d:5e` → `00:1a:2b:3c:4d:5e`, Consolas's
-slashed `ø` → `0`, and an address split by a stray space is joined again. Words stay as they are.
+**How it reads.** Windows OCR expects words, so it skips or "corrects" what is not one. Shot has its own
+reader beside it: a small neural network (`Reader.dat`, 0.6 MB) trained on drawings of random addresses,
+hashes, paths, code and words in some 45 fonts, sharp and blurred, large and small. Shot finds the lines of text by their pixels
+and reads each one letter by letter. Where its own reader is unsure, or for alphabets it does not know,
+Windows OCR's readings decide (several of them, voted on), and Windows also settles `l`, `I` and `1` in
+ordinary words. Everything runs on your PC; no picture leaves it.
+
+Measured on browser screenshots of text in 19 fonts at 11 to 16 px. "Exactly right" means every
+character of an IP, MAC, IPv6, GUID, hash, key, date, path, URL or the like:
+
+| Exactly right | Windows OCR readings only (2.8) | Now |
+|---|---|---|
+| Fonts it was trained on | 42% | **96%** |
+| Fonts it had never seen | 47% | **94%** |
+| Low resolution (shrunk to 75%, JPEG), fonts it was trained on | 10% | **86%** |
+| Low resolution, fonts it had never seen | 19% | **84%** |
+
+What stays hard: tiny blurred text, and random codes in fonts that draw `I` and `l` the same. Check those
+against the picture above the text.
+
+After reading, look-alike letters in addresses, GUIDs, hashes and numbers are put right:
+`l92.168.l.1O` → `192.168.1.10`, `0O:1a:2b:3c4d:5e` → `00:1a:2b:3c:4d:5e`. Words stay as they are.
 
 ## Shortcuts
 
@@ -168,6 +183,7 @@ Delete `data\Shot-*.dll` whenever you like; it is made again.
 | `Remove Shot.vbs` | Double-click to remove Shot (asks first; runs `Remove.ps1`) |
 | `Shot.cs` | The app |
 | `Shot.ps1` | Starts the app, and connects it to Windows OCR |
+| `Reader.dat` | What Shot's own text reader has learned: numbers, not code |
 | `data\` | Your settings, made on first start |
 
 ```

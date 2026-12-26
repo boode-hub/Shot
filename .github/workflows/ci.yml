@@ -41,7 +41,7 @@ jobs:
         run: |
           mkdir upload
           git archive --prefix=Shot/ -o "upload/Shot-$VERSION.zip" HEAD \
-            Shot.ps1 Shot.cs Shot.vbs "Remove Shot.vbs" Remove.ps1 README.md LICENSE docs
+            Shot.ps1 Shot.cs Shot.vbs Reader.dat "Remove Shot.vbs" Remove.ps1 README.md LICENSE docs
           (cd upload && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - name: Sign the checksums
         # Shot's "Check for updates" installs nothing that is not signed with this key;
